@@ -200,15 +200,25 @@ func Creat(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, 
 }
 
 func openat(t *kernel.Task, dirfd int32, pathAddr hostarch.Addr, flags uint32, mode uint, resolveFlags uint64) (uintptr, *kernel.SyscallControl, error) {
+	// Check the flags and the path name before the FD is reserved, as Linux
+	// does, so that these errors take precedence over EMFILE.
+	if err := vfs.CheckOpenFlags(flags); err != nil {
+		return 0, nil, err
+	}
 	path, err := copyInPath(t, pathAddr)
 	if err != nil {
 		return 0, nil, err
+	}
+	if !path.Absolute && !path.HasComponents() {
+		return 0, nil, linuxerr.ENOENT
 	}
 
 	// Reserve the FD before the path is resolved, as Linux does, so that an
 	// open with no FD available fails before it creates or truncates the file.
 	fdTable := t.FDTable()
-	fd, err := fdTable.ReserveFD(t, 0)
+	fd, err := fdTable.ReserveFD(t, 0, kernel.FDFlags{
+		CloseOnExec: flags&linux.O_CLOEXEC != 0,
+	})
 	if err != nil {
 		return 0, nil, err
 	}
@@ -230,9 +240,7 @@ func openat(t *kernel.Task, dirfd int32, pathAddr hostarch.Addr, flags uint32, m
 	}
 	defer file.DecRef(t)
 
-	fdTable.InstallReservedFD(fd, file, kernel.FDFlags{
-		CloseOnExec: flags&linux.O_CLOEXEC != 0,
-	})
+	fdTable.InstallReservedFD(fd, file)
 	return uintptr(fd), nil, nil
 }
 

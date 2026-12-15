@@ -68,6 +68,12 @@ type descriptor struct {
 	flags FDFlags
 }
 
+// reservedFD is an FD that ReserveFD reserved, and its flags.
+type reservedFD struct {
+	fd    int32
+	flags FDFlags
+}
+
 // MaxFdLimit defines the upper limit on the integer value of file descriptors.
 const MaxFdLimit int32 = int32(bitmap.MaxBitEntryLimit)
 
@@ -84,6 +90,12 @@ type FDTable struct {
 
 	// fdBitmap shows which fds are already in use.
 	fdBitmap bitmap.Bitmap `state:"nosave"`
+
+	// reserved holds each FD that ReserveFD reserved, and in which no file is
+	// installed yet, with its flags.
+	//
+	// +checklocks:mu
+	reserved []reservedFD `state:"nosave"`
 
 	// descriptorTable holds descriptors.
 	descriptorTable `state:".(map[int32]descriptor)"`
@@ -289,10 +301,11 @@ func (f *FDTable) NewFD(ctx context.Context, minFD int32, file *vfs.FileDescript
 }
 
 // ReserveFD reserves the lowest available FD that is greater than or equal to
-// minFD, without installing a file in it. Other allocations do not use a
-// reserved FD, and lookups do not find it. The caller must either install a
-// file in it with InstallReservedFD or release it with UnreserveFD.
-func (f *FDTable) ReserveFD(ctx context.Context, minFD int32) (int32, error) {
+// minFD, with the given flags, without installing a file in it. Other
+// allocations do not use a reserved FD, and lookups do not find it. The caller
+// must either install a file in it with InstallReservedFD or release it with
+// UnreserveFD.
+func (f *FDTable) ReserveFD(ctx context.Context, minFD int32, flags FDFlags) (int32, error) {
 	if minFD < 0 {
 		// Don't accept negative FDs.
 		return -1, unix.EINVAL
@@ -306,14 +319,21 @@ func (f *FDTable) ReserveFD(ctx context.Context, minFD int32) (int32, error) {
 	if !ok {
 		return -1, unix.EMFILE
 	}
+	f.reserved = append(f.reserved, reservedFD{fd: fd, flags: flags})
 	return fd, nil
 }
 
-// InstallReservedFD installs file in fd, which ReserveFD reserved. It takes a
-// reference on file.
-func (f *FDTable) InstallReservedFD(fd int32, file *vfs.FileDescription, flags FDFlags) {
+// InstallReservedFD installs file in fd, which ReserveFD reserved, with the
+// flags that the reservation has. It takes a reference on file.
+func (f *FDTable) InstallReservedFD(fd int32, file *vfs.FileDescription) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	i := f.reservedIndexLocked(fd)
+	if i < 0 {
+		panic(fmt.Sprintf("FD %d is not reserved", fd))
+	}
+	flags := f.reserved[i].flags
+	f.removeReservedLocked(i)
 	if df := f.set(fd, file, flags); df != nil {
 		panic("reserved FD in use")
 	}
@@ -324,6 +344,9 @@ func (f *FDTable) InstallReservedFD(fd int32, file *vfs.FileDescription, flags F
 func (f *FDTable) UnreserveFD(fd int32) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if i := f.reservedIndexLocked(fd); i >= 0 {
+		f.removeReservedLocked(i)
+	}
 	f.fdBitmap.Remove(uint32(fd))
 }
 
@@ -369,11 +392,29 @@ func (f *FDTable) allocateFDLocked(minFD, end int32) (int32, bool) {
 //
 // +checklocks:f.mu
 func (f *FDTable) isReservedLocked(fd int32) bool {
-	if !f.fdBitmap.Contains(uint32(fd)) {
-		return false
+	return f.reservedIndexLocked(fd) >= 0
+}
+
+// reservedIndexLocked returns the index of fd in f.reserved, or -1 if fd is
+// not reserved.
+//
+// +checklocks:f.mu
+func (f *FDTable) reservedIndexLocked(fd int32) int {
+	for i := range f.reserved {
+		if f.reserved[i].fd == fd {
+			return i
+		}
 	}
-	file, _, _ := f.get(fd)
-	return file == nil
+	return -1
+}
+
+// removeReservedLocked removes f.reserved[i].
+//
+// +checklocks:f.mu
+func (f *FDTable) removeReservedLocked(i int) {
+	last := len(f.reserved) - 1
+	f.reserved[i] = f.reserved[last]
+	f.reserved = f.reserved[:last]
 }
 
 // NewFDAt sets the file reference for the given FD. If there is an existing
@@ -444,7 +485,7 @@ func (f *FDTable) SetFlags(ctx context.Context, fd int32, flags FDFlags) error {
 }
 
 // SetFlagsForRange sets the flags for the given range of file descriptors
-// (inclusive: [startFd, endFd]).
+// (inclusive: [startFd, endFd]), including reserved FDs.
 func (f *FDTable) SetFlagsForRange(ctx context.Context, startFd int32, endFd int32, flags FDFlags) error {
 	if startFd < 0 || startFd > endFd {
 		return unix.EBADF
@@ -453,6 +494,11 @@ func (f *FDTable) SetFlagsForRange(ctx context.Context, startFd int32, endFd int
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
+	for i := range f.reserved {
+		if r := &f.reserved[i]; r.fd >= startFd && r.fd <= endFd {
+			r.flags = flags
+		}
+	}
 	for fd, err := f.fdBitmap.FirstOne(uint32(startFd)); err == nil && fd <= uint32(endFd); fd, err = f.fdBitmap.FirstOne(fd + 1) {
 		fdI32 := int32(fd)
 		file, _, _ := f.get(fdI32)

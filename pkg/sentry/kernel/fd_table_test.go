@@ -198,7 +198,7 @@ func TestFDTable(t *testing.T) {
 // until a file is installed in it.
 func TestReserveFD(t *testing.T) {
 	runTest(t, func(ctx context.Context, fdTable *FDTable, fd *vfs.FileDescription, _ *limits.LimitSet) {
-		reserved, err := fdTable.ReserveFD(ctx, 0)
+		reserved, err := fdTable.ReserveFD(ctx, 0, FDFlags{})
 		if err != nil || reserved != 0 {
 			t.Fatalf("fdTable.ReserveFD(0): got (%d, %v), want (0, nil)", reserved, err)
 		}
@@ -226,7 +226,7 @@ func TestReserveFD(t *testing.T) {
 			file.DecRef(ctx)
 		}
 
-		fdTable.InstallReservedFD(reserved, fd, FDFlags{})
+		fdTable.InstallReservedFD(reserved, fd)
 		if file, _ := fdTable.Get(reserved); file != fd {
 			t.Errorf("fdTable.Get(%d) after InstallReservedFD: got %v, want %v", reserved, file, fd)
 		}
@@ -237,7 +237,7 @@ func TestReserveFD(t *testing.T) {
 		}
 
 		// An unreserved FD is available again.
-		if reserved, err = fdTable.ReserveFD(ctx, 0); err != nil || reserved != 0 {
+		if reserved, err = fdTable.ReserveFD(ctx, 0, FDFlags{}); err != nil || reserved != 0 {
 			t.Fatalf("fdTable.ReserveFD(0): got (%d, %v), want (0, nil)", reserved, err)
 		}
 		fdTable.UnreserveFD(reserved)
@@ -245,6 +245,78 @@ func TestReserveFD(t *testing.T) {
 			t.Errorf("fdTable.NewFD(0) after UnreserveFD(0): got (%d, %v), want (0, nil)", next, err)
 		}
 	})
+}
+
+// TestReservedFDFlags checks that a file installed in a reserved FD has the
+// flags of the reservation, including flags that SetFlagsForRange set on it.
+func TestReservedFDFlags(t *testing.T) {
+	cloexec := FDFlags{CloseOnExec: true}
+	for _, test := range []struct {
+		name string
+		// reserveFlags are the flags passed to ReserveFD.
+		reserveFlags FDFlags
+		// rangeFlags, if not nil, are the flags that SetFlagsForRange sets on
+		// all FDs from the reserved FD on, before the file is installed.
+		rangeFlags *FDFlags
+		// rangeAfterFD is true if this range starts after the reserved FD
+		// instead.
+		rangeAfterFD bool
+		want         FDFlags
+	}{
+		{
+			name: "no flags",
+			want: FDFlags{},
+		},
+		{
+			name:         "CloseOnExec",
+			reserveFlags: cloexec,
+			want:         cloexec,
+		},
+		{
+			name:       "SetFlagsForRange sets CloseOnExec",
+			rangeFlags: &cloexec,
+			want:       cloexec,
+		},
+		{
+			name:         "SetFlagsForRange clears CloseOnExec",
+			reserveFlags: cloexec,
+			rangeFlags:   &FDFlags{},
+			want:         FDFlags{},
+		},
+		{
+			name:         "SetFlagsForRange after the FD",
+			rangeFlags:   &cloexec,
+			rangeAfterFD: true,
+			want:         FDFlags{},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			runTest(t, func(ctx context.Context, fdTable *FDTable, fd *vfs.FileDescription, _ *limits.LimitSet) {
+				reserved, err := fdTable.ReserveFD(ctx, 0, test.reserveFlags)
+				if err != nil {
+					t.Fatalf("fdTable.ReserveFD(0, %+v): got %v, want nil", test.reserveFlags, err)
+				}
+				if test.rangeFlags != nil {
+					start := reserved
+					if test.rangeAfterFD {
+						start++
+					}
+					if err := fdTable.SetFlagsForRange(ctx, start, MaxFdLimit, *test.rangeFlags); err != nil {
+						t.Fatalf("fdTable.SetFlagsForRange(%d, %d, %+v): got %v, want nil", start, MaxFdLimit, *test.rangeFlags, err)
+					}
+				}
+				fdTable.InstallReservedFD(reserved, fd)
+				file, flags := fdTable.Get(reserved)
+				if file == nil {
+					t.Fatalf("fdTable.Get(%d) after InstallReservedFD: got nil, want %v", reserved, fd)
+				}
+				file.DecRef(ctx)
+				if flags != test.want {
+					t.Errorf("fdTable.Get(%d) after InstallReservedFD: got flags %+v, want %+v", reserved, flags, test.want)
+				}
+			})
+		})
+	}
 }
 
 func TestFDTableRemoveDoesNotGrow(t *testing.T) {
@@ -365,11 +437,11 @@ func BenchmarkReserveInstallAndRemove(b *testing.B) {
 	runTest(b, func(ctx context.Context, fdTable *FDTable, fd *vfs.FileDescription, _ *limits.LimitSet) {
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
-			newFD, err := fdTable.ReserveFD(ctx, 0)
+			newFD, err := fdTable.ReserveFD(ctx, 0, FDFlags{})
 			if err != nil {
 				b.Fatalf("fdTable.ReserveFD: got %v, wanted nil", err)
 			}
-			fdTable.InstallReservedFD(newFD, fd, FDFlags{})
+			fdTable.InstallReservedFD(newFD, fd)
 			fdTable.Remove(ctx, newFD).DecRef(ctx)
 		}
 	})

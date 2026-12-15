@@ -698,6 +698,38 @@ TEST_F(OpenTest, FullFDTable) {
   EXPECT_EQ(stat.st_size, test_data_.length());
 }
 
+// When no FD is available, open fails with an error for invalid flags or an
+// invalid path name rather than with EMFILE.
+TEST_F(OpenTest, FullFDTableInvalidArguments) {
+  const TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  char* totally_not_null = nullptr;
+
+  // Lower the limit to the lowest free FD, so that no FD is available.
+  int lowest_free_fd;
+  {
+    const FileDescriptor fd =
+        ASSERT_NO_ERRNO_AND_VALUE(Open(test_file_name_, O_RDONLY));
+    lowest_free_fd = fd.get();
+  }
+  const Cleanup restore_limit = ASSERT_NO_ERRNO_AND_VALUE(
+      ScopedSetSoftRlimit(RLIMIT_NOFILE, lowest_free_fd));
+
+  // O_TMPFILE requires a writable access mode and excludes O_CREAT.
+  EXPECT_THAT(open(dir.path().c_str(), O_TMPFILE | O_RDONLY, 0600),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(open(dir.path().c_str(), O_TMPFILE | O_CREAT | O_RDWR, 0600),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(open(totally_not_null, O_TMPFILE | O_RDONLY, 0600),
+              SyscallFailsWithErrno(EINVAL));
+
+  EXPECT_THAT(open(totally_not_null, O_RDONLY), SyscallFailsWithErrno(EFAULT));
+  EXPECT_THAT(open("", O_RDONLY), SyscallFailsWithErrno(ENOENT));
+
+  // With valid arguments, open fails with EMFILE.
+  EXPECT_THAT(open(dir.path().c_str(), O_TMPFILE | O_RDWR, 0600),
+              SyscallFailsWithErrno(EMFILE));
+}
+
 #if defined(__aarch64__)
 // On arm64, if the first argument of a syscall equals one of the kernel's
 // internal restart codes (-513 / `-ERESTARTNOINTR`, etc.), the host kernel's
